@@ -1,0 +1,708 @@
+-- void_stealth.lua | Roblox | Synapse X / KRNL / Fluxus / Wave
+-- v2.3 — void bait + anti-void + menu PC / MOBILE
+--
+-- PC     : phím tắt + bấm chuột vào menu
+--          [E] void  [R] ghost  [T] home  [B] bait  [Y] anti-void  [RightShift] ẩn/hiện menu
+-- MOBILE : bấm nút trên menu (nút to, kéo header để di chuyển)
+-- Đổi chế độ bất kỳ lúc nào bằng nút ⇄ trên thanh tiêu đề.
+
+-- ════════════════ CONFIG ════════════════════
+local CFG = {
+    key_void    = Enum.KeyCode.E,
+    key_ghost   = Enum.KeyCode.R,
+    key_home    = Enum.KeyCode.T,
+    key_bait    = Enum.KeyCode.B,
+    key_anti    = Enum.KeyCode.Y,
+    key_menu    = Enum.KeyCode.RightShift,
+    offset      = 0.1,
+    ghost_alpha = 0.65,
+    safe_min_y  = 5,
+    bait_range  = 35,    -- studs để scan
+    bait_radius = 3.5,   -- oscillation quanh tâm (studs)
+    bait_speed  = 0.5,   -- rad/s — chậm = tự nhiên hơn
+    feed_max    = 3,     -- số dòng kill feed hiện
+    anti_margin   = 60,  -- studs phía trên kill plane thì kéo về
+    anti_cooldown = 0.5, -- giây giữa 2 lần kéo
+    mode_file   = "void_stealth_mode.txt", -- lưu chế độ (nếu executor hỗ trợ)
+}
+-- ════════════════════════════════════════════
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local lp = Players.LocalPlayer
+
+local state = {
+    void_active  = false,
+    ghost_active = false,
+    anti_active  = true,
+    lockConn     = nil,
+    safeConn     = nil,
+    antiConn     = nil,
+    safePos      = nil,
+    frozenCF     = nil,
+    origTrans    = {},
+    antiLast     = 0,
+    antiSaves    = 0,
+}
+
+local bait = {
+    active   = false,
+    conn     = nil,
+    t        = 0,
+    scanT    = 0,
+    basePos  = nil,
+    victims  = {},
+    feed     = {},
+}
+
+-- hành động dùng chung cho phím + nút (điền ở cuối file)
+local actions = {}
+
+-- ── Utility ──────────────────────────────────
+local function getRoot()
+    local c = lp.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHum()
+    local c = lp.Character
+    return c and c:FindFirstChildOfClass("Humanoid")
+end
+
+local function zeroVelocity(part)
+    local ok = pcall(function()
+        part.AssemblyLinearVelocity  = Vector3.zero
+        part.AssemblyAngularVelocity = Vector3.zero
+    end)
+    if not ok then
+        pcall(function() part.Velocity    = Vector3.zero end)
+        pcall(function() part.RotVelocity = Vector3.zero end)
+    end
+end
+
+local function mk(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+
+-- ════════════════ GUI ════════════════════════
+-- Palette (vuông, viền mảnh, tối giản)
+local C = {
+    BG      = Color3.fromRGB(12, 12, 14),
+    HEADER  = Color3.fromRGB(22, 22, 27),
+    ROW     = Color3.fromRGB(24, 24, 29),
+    ROW_ON  = Color3.fromRGB(34, 34, 42),
+    STROKE  = Color3.fromRGB(62, 62, 72),
+    TEXT    = Color3.fromRGB(225, 225, 230),
+    DIM     = Color3.fromRGB(130, 130, 140),
+    GREEN   = Color3.fromRGB(80, 220, 120),
+    BLUE    = Color3.fromRGB(100, 185, 255),
+    YELLOW  = Color3.fromRGB(255, 210, 60),
+    ORANGE  = Color3.fromRGB(255, 160, 60),
+    RED     = Color3.fromRGB(255, 90, 90),
+}
+
+local FONT = Enum.Font.Code
+
+local ui = {
+    mode      = nil,    -- "pc" | "mobile"
+    gui       = nil,
+    root      = nil,
+    body      = nil,
+    rows      = {},
+    feed      = nil,
+    conns     = {},
+    minimized = false,
+}
+
+local function destroyUI()
+    for _, c in ipairs(ui.conns) do pcall(function() c:Disconnect() end) end
+    ui.conns = {}
+    local ex = lp.PlayerGui:FindFirstChild("VoidHUD")
+    if ex then ex:Destroy() end
+    ui.gui, ui.root, ui.body, ui.feed = nil, nil, nil, nil
+    ui.rows = {}
+end
+
+local function newScreenGui()
+    return mk("ScreenGui", {
+        Name           = "VoidHUD",
+        ResetOnSpawn   = false,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    }, lp.PlayerGui)
+end
+
+local function saveMode(m)
+    pcall(function() writefile(CFG.mode_file, m) end)
+end
+
+local function loadMode()
+    local ok, res = pcall(function()
+        if isfile and isfile(CFG.mode_file) then return readfile(CFG.mode_file) end
+    end)
+    if ok and (res == "pc" or res == "mobile") then return res end
+    return nil
+end
+
+-- ── refresh ──────────────────────────────────
+local function setRow(key, text, col, on)
+    local r = ui.rows[key]
+    if not r then return end
+    r.stat.Text            = text
+    r.stat.TextColor3      = col
+    r.accent.BackgroundColor3 = on and col or C.STROKE
+    r.btn.BackgroundColor3 = on and C.ROW_ON or C.ROW
+end
+
+local function refreshGUI()
+    if not ui.root then return end
+
+    -- khi bait active, giả VOID = off để screen-watcher thấy bình thường
+    local voidOn = state.void_active and not bait.active
+    setRow("void",  voidOn and "ON" or "OFF", voidOn and C.GREEN or C.DIM, voidOn)
+
+    setRow("ghost", state.ghost_active and "ON" or "OFF",
+        state.ghost_active and C.BLUE or C.DIM, state.ghost_active)
+
+    local homeTxt = state.safePos and ("Y=%.1f"):format(state.safePos.Y) or "no save"
+    setRow("home", homeTxt, state.safePos and C.TEXT or C.DIM, false)
+
+    local baitTxt = bait.active and ("ON | " .. #bait.feed .. " kills") or "OFF"
+    setRow("bait", baitTxt, bait.active and C.YELLOW or C.DIM, bait.active)
+
+    local antiTxt = state.anti_active
+        and ("ON" .. (state.antiSaves > 0 and (" | " .. state.antiSaves .. " saves") or ""))
+        or "OFF"
+    setRow("anti", antiTxt, state.anti_active and C.ORANGE or C.DIM, state.anti_active)
+
+    if ui.feed then
+        if #bait.feed > 0 then
+            ui.feed.Text       = "⚡ " .. table.concat(bait.feed, " · ")
+            ui.feed.TextColor3 = C.RED
+        else
+            ui.feed.Text = ""
+        end
+    end
+end
+
+-- ── Mode picker (màn hình chọn PC / MOBILE) ──
+local buildMenu -- forward
+
+local function showPicker()
+    destroyUI()
+    ui.gui = newScreenGui()
+
+    local f = mk("Frame", {
+        Size             = UDim2.new(0, 280, 0, 150),
+        AnchorPoint      = Vector2.new(0.5, 0.5),
+        Position         = UDim2.new(0.5, 0, 0.5, 0),
+        BackgroundColor3 = C.BG,
+        BorderSizePixel  = 0,
+    }, ui.gui)
+    mk("UIStroke", { Color = C.STROKE, Thickness = 1 }, f)
+    ui.root = nil -- picker không cần refresh
+
+    local head = mk("Frame", {
+        Size = UDim2.new(1, 0, 0, 30),
+        BackgroundColor3 = C.HEADER, BorderSizePixel = 0,
+    }, f)
+    mk("TextLabel", {
+        Size = UDim2.new(1, -12, 1, 0), Position = UDim2.new(0, 10, 0, 0),
+        BackgroundTransparency = 1, Font = FONT, TextSize = 14,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextColor3 = C.TEXT, Text = "VOID STEALTH  ·  CHỌN CHẾ ĐỘ",
+    }, head)
+
+    local function pick(m, x, title, sub, col)
+        local b = mk("TextButton", {
+            Size = UDim2.new(0.5, -15, 0, 84),
+            Position = UDim2.new(x, x == 0 and 10 or 5, 0, 42),
+            BackgroundColor3 = C.ROW, BorderSizePixel = 0,
+            AutoButtonColor = true, Text = "",
+        }, f)
+        mk("UIStroke", { Color = C.STROKE, Thickness = 1 }, b)
+        mk("Frame", {
+            Size = UDim2.new(1, 0, 0, 3), BackgroundColor3 = col, BorderSizePixel = 0,
+        }, b)
+        mk("TextLabel", {
+            Size = UDim2.new(1, 0, 0, 30), Position = UDim2.new(0, 0, 0, 22),
+            BackgroundTransparency = 1, Font = FONT, TextSize = 20,
+            TextColor3 = C.TEXT, Text = title,
+        }, b)
+        mk("TextLabel", {
+            Size = UDim2.new(1, -8, 0, 28), Position = UDim2.new(0, 4, 0, 52),
+            BackgroundTransparency = 1, Font = FONT, TextSize = 11,
+            TextColor3 = C.DIM, TextWrapped = true, Text = sub,
+        }, b)
+        b.Activated:Connect(function()
+            saveMode(m)
+            buildMenu(m)
+        end)
+    end
+
+    pick("pc",     0,   "PC",     "phím tắt + chuột",   C.BLUE)
+    pick("mobile", 0.5, "MOBILE", "bấm nút trên menu",  C.GREEN)
+end
+
+-- ── Menu chính ───────────────────────────────
+function buildMenu(mode)
+    destroyUI()
+    ui.mode      = mode
+    ui.minimized = false
+    ui.gui       = newScreenGui()
+
+    local isPC   = (mode == "pc")
+    local W      = isPC and 220 or 270
+    local HEAD_H = isPC and 26 or 36
+    local ROW_H  = isPC and 26 or 44
+    local TS     = isPC and 13 or 16
+    local FEED_H = 20
+    local PAD    = 4
+
+    local defs = {
+        { key = "void",  name = "VOID",  hint = CFG.key_void.Name  },
+        { key = "ghost", name = "GHOST", hint = CFG.key_ghost.Name },
+        { key = "home",  name = "HOME",  hint = CFG.key_home.Name  },
+        { key = "bait",  name = "BAIT",  hint = CFG.key_bait.Name  },
+        { key = "anti",  name = "ANTI",  hint = CFG.key_anti.Name  },
+    }
+
+    local bodyH = PAD + #defs * (ROW_H + 2) + FEED_H + PAD
+    local fullH = HEAD_H + bodyH
+
+    local root = mk("Frame", {
+        Size             = UDim2.new(0, W, 0, fullH),
+        Position         = UDim2.new(0, 10, 0.5, -fullH / 2),
+        BackgroundColor3 = C.BG,
+        BorderSizePixel  = 0,
+        Active           = true,
+    }, ui.gui)
+    mk("UIStroke", { Color = C.STROKE, Thickness = 1 }, root)
+    ui.root = root
+
+    -- header
+    local header = mk("Frame", {
+        Size = UDim2.new(1, 0, 0, HEAD_H),
+        BackgroundColor3 = C.HEADER, BorderSizePixel = 0,
+    }, root)
+    mk("Frame", { -- vạch accent dưới header
+        Size = UDim2.new(1, 0, 0, 1), Position = UDim2.new(0, 0, 1, -1),
+        BackgroundColor3 = isPC and C.BLUE or C.GREEN, BorderSizePixel = 0,
+    }, header)
+    mk("TextLabel", {
+        Size = UDim2.new(1, -(HEAD_H * 2 + 8), 1, 0), Position = UDim2.new(0, 8, 0, 0),
+        BackgroundTransparency = 1, Font = FONT, TextSize = TS,
+        TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = C.TEXT,
+        Text = "VOID STEALTH  " .. (isPC and "[PC]" or "[MB]"),
+    }, header)
+
+    local function hbtn(txt, offsetFromRight)
+        return mk("TextButton", {
+            Size = UDim2.new(0, HEAD_H, 1, -1),
+            Position = UDim2.new(1, -HEAD_H * offsetFromRight, 0, 0),
+            BackgroundTransparency = 1, Font = FONT, TextSize = TS + 2,
+            TextColor3 = C.DIM, Text = txt, AutoButtonColor = true,
+        }, header)
+    end
+    local btnMode = hbtn("⇄", 2)
+    local btnMin  = hbtn("–", 1)
+
+    -- body
+    local body = mk("Frame", {
+        Size = UDim2.new(1, 0, 0, bodyH), Position = UDim2.new(0, 0, 0, HEAD_H),
+        BackgroundTransparency = 1,
+    }, root)
+    ui.body = body
+    mk("UIListLayout", {
+        Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder,
+    }, body)
+    mk("UIPadding", {
+        PaddingTop = UDim.new(0, PAD), PaddingLeft = UDim.new(0, PAD), PaddingRight = UDim.new(0, PAD),
+    }, body)
+
+    for i, d in ipairs(defs) do
+        local btn = mk("TextButton", {
+            Size = UDim2.new(1, 0, 0, ROW_H), LayoutOrder = i,
+            BackgroundColor3 = C.ROW, BorderSizePixel = 0,
+            AutoButtonColor = true, Text = "",
+        }, body)
+        mk("UIStroke", { Color = C.STROKE, Thickness = 1 }, btn)
+        local accent = mk("Frame", {
+            Size = UDim2.new(0, 3, 1, 0), BackgroundColor3 = C.STROKE, BorderSizePixel = 0,
+        }, btn)
+        mk("TextLabel", {
+            Size = UDim2.new(0.5, 0, 1, 0), Position = UDim2.new(0, 10, 0, 0),
+            BackgroundTransparency = 1, Font = FONT, TextSize = TS,
+            TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = C.TEXT,
+            Text = isPC and (d.name .. " [" .. d.hint .. "]") or d.name,
+        }, btn)
+        local stat = mk("TextLabel", {
+            Size = UDim2.new(0.5, -10, 1, 0), Position = UDim2.new(0.5, 0, 0, 0),
+            BackgroundTransparency = 1, Font = FONT, TextSize = TS - 1,
+            TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = C.DIM, Text = "",
+        }, btn)
+        btn.Activated:Connect(function()
+            local fn = actions[d.key]
+            if fn then fn() end
+        end)
+        ui.rows[d.key] = { btn = btn, accent = accent, stat = stat }
+    end
+
+    ui.feed = mk("TextLabel", {
+        Size = UDim2.new(1, 0, 0, FEED_H), LayoutOrder = 99,
+        BackgroundTransparency = 1, Font = FONT, TextSize = TS - 2,
+        TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = C.RED, Text = "",
+    }, body)
+
+    -- minimize
+    btnMin.Activated:Connect(function()
+        ui.minimized = not ui.minimized
+        body.Visible = not ui.minimized
+        root.Size = UDim2.new(0, W, 0, ui.minimized and HEAD_H or fullH)
+        btnMin.Text = ui.minimized and "+" or "–"
+    end)
+
+    -- đổi chế độ
+    btnMode.Activated:Connect(showPicker)
+
+    -- kéo menu bằng header (chuột + cảm ứng)
+    local dragging, dragStart, startPos = false, nil, nil
+    table.insert(ui.conns, header.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1
+            or i.UserInputType == Enum.UserInputType.Touch then
+            dragging, dragStart, startPos = true, i.Position, root.Position
+            i.Changed:Connect(function()
+                if i.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end))
+    table.insert(ui.conns, UserInputService.InputChanged:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement
+            or i.UserInputType == Enum.UserInputType.Touch) then
+            local d = i.Position - dragStart
+            root.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + d.X,
+                startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end))
+
+    refreshGUI()
+end
+
+-- ════════════════ CORE ═══════════════════════
+
+-- ── Ghost mode ───────────────────────────────
+local function applyGhost(on)
+    local c = lp.Character
+    if not c then return end
+    for _, p in ipairs(c:GetDescendants()) do
+        if p:IsA("BasePart") or p:IsA("Decal") then
+            if on then
+                state.origTrans[p] = p.Transparency
+                p.Transparency = CFG.ghost_alpha
+            elseif state.origTrans[p] ~= nil then
+                p.Transparency = state.origTrans[p]
+            end
+        end
+    end
+    if not on then state.origTrans = {} end
+end
+
+-- ── Body mover freeze ────────────────────────
+local function freezeMovers(freeze)
+    local c = lp.Character
+    if not c then return end
+    for _, obj in ipairs(c:GetDescendants()) do
+        if obj:IsA("BodyMover") then
+            pcall(function()
+                obj.MaxForce = freeze and Vector3.zero or Vector3.new(4e5,4e5,4e5)
+            end)
+        end
+    end
+end
+
+-- ── Void lock ────────────────────────────────
+local function enterVoid()
+    local r, h = getRoot(), getHum()
+    if not r or not h then return end
+
+    local vY = workspace.FallenPartsDestroyHeight + CFG.offset
+    state.frozenCF = CFrame.new(r.Position.X, vY, r.Position.Z)
+    h.PlatformStand = true
+    freezeMovers(true)
+
+    state.lockConn = RunService.Heartbeat:Connect(function(dt)
+        local rr = getRoot()
+        if not rr then return end
+
+        if bait.active and bait.basePos then
+            bait.t = bait.t + dt * CFG.bait_speed
+            local bx = bait.basePos.X + math.sin(bait.t) * CFG.bait_radius
+            local bz = bait.basePos.Z + math.cos(bait.t * 0.7) * CFG.bait_radius
+            state.frozenCF = CFrame.new(bx, workspace.FallenPartsDestroyHeight + CFG.offset, bz)
+        else
+            if math.abs(rr.Position.Y - state.frozenCF.Position.Y) > 2 then
+                state.frozenCF = CFrame.new(
+                    rr.Position.X,
+                    workspace.FallenPartsDestroyHeight + CFG.offset,
+                    rr.Position.Z
+                )
+            end
+        end
+
+        rr.CFrame = state.frozenCF
+        zeroVelocity(rr)
+    end)
+end
+
+local function exitVoid()
+    if state.lockConn then
+        state.lockConn:Disconnect()
+        state.lockConn = nil
+    end
+    local r, h = getRoot(), getHum()
+    if not r or not h then return end
+    freezeMovers(false)
+    h.PlatformStand = false
+    state.frozenCF  = nil
+    if state.safePos then
+        r.CFrame = CFrame.new(state.safePos + Vector3.new(0, 3, 0))
+        zeroVelocity(r)
+    end
+end
+
+-- ── Safe position tracker ────────────────────
+local lastRefresh = 0
+local function startSafeTracker()
+    if state.safeConn then state.safeConn:Disconnect() end
+    state.safeConn = RunService.Heartbeat:Connect(function()
+        if state.void_active then return end
+        local r, h = getRoot(), getHum()
+        if not r or not h then return end
+        if h.FloorMaterial ~= Enum.Material.Air
+            and r.Position.Y > CFG.safe_min_y
+        then
+            state.safePos = r.Position
+            local now = os.clock()
+            if now - lastRefresh > 0.5 then
+                lastRefresh = now
+                refreshGUI()
+            end
+        end
+    end)
+end
+
+startSafeTracker()
+
+-- ── Anti-void ────────────────────────────────
+local function antiTarget()
+    if state.safePos then
+        return state.safePos + Vector3.new(0, 3, 0)
+    end
+    local spawn = workspace:FindFirstChildWhichIsA("SpawnLocation", true)
+    if spawn then
+        return spawn.Position + Vector3.new(0, 5, 0)
+    end
+    return nil
+end
+
+local function startAntiVoid()
+    if state.antiConn then state.antiConn:Disconnect() end
+    state.antiConn = RunService.Heartbeat:Connect(function()
+        if not state.anti_active then return end
+        if state.void_active or bait.active then return end
+
+        local r = getRoot()
+        if not r then return end
+
+        local limit = workspace.FallenPartsDestroyHeight + CFG.anti_margin
+        if r.Position.Y > limit then return end
+
+        local now = os.clock()
+        if now - state.antiLast < CFG.anti_cooldown then return end
+
+        local target = antiTarget()
+        if not target then return end
+
+        state.antiLast = now
+        r.CFrame = CFrame.new(target)
+        zeroVelocity(r)
+        state.antiSaves = state.antiSaves + 1
+        refreshGUI()
+    end)
+end
+
+startAntiVoid()
+
+-- ── Home warp ────────────────────────────────
+local function warpHome()
+    if not state.safePos then return end
+    if state.void_active then
+        state.void_active = false
+        exitVoid()
+    end
+    local r = getRoot()
+    if not r then return end
+    r.CFrame = CFrame.new(state.safePos + Vector3.new(0, 3, 0))
+    zeroVelocity(r)
+end
+
+-- ── Bait proximity scan ───────────────────────
+local function scanVictims()
+    local myRoot = getRoot()
+    if not myRoot then return end
+    local myPos  = myRoot.Position
+    local killY  = workspace.FallenPartsDestroyHeight
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr == lp then continue end
+        local c = plr.Character
+        local pr = c and c:FindFirstChild("HumanoidRootPart")
+        if not pr then
+            bait.victims[plr] = nil
+            continue
+        end
+
+        local dist = (pr.Position - myPos).Magnitude
+        local vy   = pr.Position.Y
+
+        if dist <= CFG.bait_range then
+            local v = bait.victims[plr] or { lastY = vy, baited = false }
+
+            if not v.baited and vy < killY + 2 then
+                v.baited = true
+                table.insert(bait.feed, 1, plr.Name)
+                if #bait.feed > CFG.feed_max then
+                    table.remove(bait.feed)
+                end
+                refreshGUI()
+            end
+
+            v.lastY = vy
+            bait.victims[plr] = v
+        else
+            bait.victims[plr] = nil
+        end
+    end
+end
+
+-- ── Bait mode ────────────────────────────────
+local function enterBait()
+    local r = getRoot()
+    if not r then return end
+
+    if not state.void_active then
+        state.void_active = true
+        enterVoid()
+    end
+
+    bait.basePos = Vector3.new(r.Position.X, 0, r.Position.Z)
+    bait.t       = 0
+    bait.victims = {}
+
+    if state.ghost_active then
+        state.ghost_active = false
+        applyGhost(false)
+    end
+
+    bait.conn = RunService.Heartbeat:Connect(function(dt)
+        bait.scanT = bait.scanT + dt
+        if bait.scanT >= 0.3 then
+            bait.scanT = 0
+            scanVictims()
+        end
+    end)
+end
+
+local function exitBait()
+    if bait.conn then
+        bait.conn:Disconnect()
+        bait.conn = nil
+    end
+    bait.basePos = nil
+    bait.t       = 0
+    bait.scanT   = 0
+    bait.victims = {}
+end
+
+-- ════════════════ ACTIONS (phím + nút) ═══════
+function actions.void()
+    if not getRoot() then return end
+    state.void_active = not state.void_active
+    if state.void_active then
+        enterVoid()
+    else
+        if bait.active then bait.active = false; exitBait() end
+        exitVoid()
+    end
+    refreshGUI()
+end
+
+function actions.ghost()
+    if bait.active then return end -- ghost bị khóa khi đang bait
+    state.ghost_active = not state.ghost_active
+    applyGhost(state.ghost_active)
+    refreshGUI()
+end
+
+function actions.home()
+    if bait.active then bait.active = false; exitBait() end
+    warpHome()
+    refreshGUI()
+end
+
+function actions.bait()
+    if not getRoot() then return end
+    bait.active = not bait.active
+    if bait.active then enterBait() else exitBait() end
+    refreshGUI()
+end
+
+function actions.anti()
+    state.anti_active = not state.anti_active
+    refreshGUI()
+end
+
+-- ── Input (chỉ chạy ở chế độ PC) ─────────────
+UserInputService.InputBegan:Connect(function(input, gpe)
+    if gpe then return end
+    if ui.mode ~= "pc" then return end
+
+    local k = input.KeyCode
+    if     k == CFG.key_void  then actions.void()
+    elseif k == CFG.key_ghost then actions.ghost()
+    elseif k == CFG.key_home  then actions.home()
+    elseif k == CFG.key_bait  then actions.bait()
+    elseif k == CFG.key_anti  then actions.anti()
+    elseif k == CFG.key_menu  then
+        if ui.root then ui.root.Visible = not ui.root.Visible end
+    end
+end)
+
+-- ── Respawn cleanup ──────────────────────────
+lp.CharacterAdded:Connect(function()
+    if state.lockConn then state.lockConn:Disconnect(); state.lockConn = nil end
+    if bait.conn then bait.conn:Disconnect(); bait.conn = nil end
+    state.void_active  = false
+    state.ghost_active = false
+    state.frozenCF     = nil
+    state.origTrans    = {}
+    state.antiLast     = 0
+    bait.active        = false
+    bait.basePos       = nil
+    bait.t             = 0
+    bait.victims       = {}
+    startSafeTracker()
+    startAntiVoid()
+    refreshGUI()
+end)
+
+-- ── Khởi động ────────────────────────────────
+local saved = loadMode()
+if saved then buildMenu(saved) else showPicker() end
+
+print("[void_stealth v2.3] loaded — chọn PC / MOBILE trên menu")
