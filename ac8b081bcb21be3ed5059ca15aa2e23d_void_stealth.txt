@@ -1,0 +1,467 @@
+-- void_stealth.lua | Roblox | Synapse X / KRNL / Fluxus / Wave
+-- v2.2 — void bait + anti-void
+-- [E] void lock  [R] ghost  [T] home  [B] bait mode  [Y] anti-void
+
+-- ════════════════ CONFIG ════════════════════
+local CFG = {
+    key_void    = Enum.KeyCode.E,
+    key_ghost   = Enum.KeyCode.R,
+    key_home    = Enum.KeyCode.T,
+    key_bait    = Enum.KeyCode.B,
+    key_anti    = Enum.KeyCode.Y,
+    offset      = 0.1,
+    ghost_alpha = 0.65,
+    safe_min_y  = 5,
+    bait_range  = 35,    -- studs để scan
+    bait_radius = 3.5,   -- oscillation quanh tâm (studs)
+    bait_speed  = 0.5,   -- rad/s — chậm = tự nhiên hơn
+    feed_max    = 3,     -- số dòng kill feed hiện
+    anti_margin   = 60,  -- studs phía trên kill plane thì kéo về
+    anti_cooldown = 0.5, -- giây giữa 2 lần kéo (tránh lặp)
+}
+-- ════════════════════════════════════════════
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local lp = Players.LocalPlayer
+
+local state = {
+    void_active  = false,
+    ghost_active = false,
+    anti_active  = true,   -- anti-void mặc định BẬT
+    lockConn     = nil,
+    safeConn     = nil,
+    antiConn     = nil,
+    safePos      = nil,
+    frozenCF     = nil,
+    origTrans    = {},
+    antiLast     = 0,
+    antiSaves    = 0,
+}
+
+local bait = {
+    active   = false,
+    conn     = nil,
+    t        = 0,
+    scanT    = 0,
+    basePos  = nil,       -- tâm oscillation khi bật bait
+    victims  = {},        -- [player] = { lastY, baited }
+    feed     = {},        -- danh sách tên đã baited
+}
+
+-- ── Utility ──────────────────────────────────
+local function getRoot()
+    local c = lp.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHum()
+    local c = lp.Character
+    return c and c:FindFirstChildOfClass("Humanoid")
+end
+
+local function zeroVelocity(part)
+    local ok = pcall(function()
+        part.AssemblyLinearVelocity  = Vector3.zero
+        part.AssemblyAngularVelocity = Vector3.zero
+    end)
+    if not ok then
+        pcall(function() part.Velocity    = Vector3.zero end)
+        pcall(function() part.RotVelocity = Vector3.zero end)
+    end
+end
+
+-- ── GUI ──────────────────────────────────────
+local function buildGUI()
+    local existing = lp.PlayerGui:FindFirstChild("VoidHUD")
+    if existing then existing:Destroy() end
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name           = "VoidHUD"
+    sg.ResetOnSpawn   = false
+    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    sg.Parent         = lp.PlayerGui
+
+    local frame = Instance.new("Frame")
+    frame.Size                   = UDim2.new(0, 185, 0, 135)
+    frame.Position               = UDim2.new(0, 10, 0.5, -67)
+    frame.BackgroundColor3       = Color3.fromRGB(8, 8, 8)
+    frame.BackgroundTransparency = 0.25
+    frame.BorderSizePixel        = 0
+    frame.Parent                 = sg
+    Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 6)
+
+    local function lbl(name, posY, txt)
+        local l = Instance.new("TextLabel")
+        l.Name               = name
+        l.Size               = UDim2.new(1, -10, 0, 18)
+        l.Position           = UDim2.new(0, 6, 0, posY)
+        l.BackgroundTransparency = 1
+        l.TextColor3         = Color3.fromRGB(210, 210, 210)
+        l.TextXAlignment     = Enum.TextXAlignment.Left
+        l.Font               = Enum.Font.Code
+        l.TextSize           = 13
+        l.Text               = txt
+        l.Parent             = frame
+        return l
+    end
+
+    -- divider
+    local div = Instance.new("Frame")
+    div.Size             = UDim2.new(1, -12, 0, 1)
+    div.Position         = UDim2.new(0, 6, 0, 100)
+    div.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
+    div.BorderSizePixel  = 0
+    div.Parent           = frame
+
+    return {
+        void  = lbl("Void",  6,   "VOID  [E]  ■ off"),
+        ghost = lbl("Ghost", 26,  "GHOST [R]  ■ off"),
+        home  = lbl("Home",  46,  "HOME  [T]  — no save"),
+        baitL = lbl("Bait",  65,  "BAIT  [B]  ■ off"),
+        antiL = lbl("Anti",  84,  "ANTI  [Y]  ▶ on"),
+        feed  = lbl("Feed",  107, ""),
+    }
+end
+
+local gui = buildGUI()
+
+local GREEN  = Color3.fromRGB(80,  220, 120)
+local BLUE   = Color3.fromRGB(100, 185, 255)
+local RED    = Color3.fromRGB(255, 90,  90)
+local YELLOW = Color3.fromRGB(255, 210, 60)
+local ORANGE = Color3.fromRGB(255, 160, 60)
+local DIM    = Color3.fromRGB(210, 210, 210)
+
+local function refreshGUI()
+    if not gui then return end
+
+    -- khi bait active, giả VOID = off để screen-watcher thấy bình thường
+    local voidTxt = bait.active
+        and "VOID  [E]  ■ off"
+        or ("VOID  [E]  " .. (state.void_active and "▶ on" or "■ off"))
+    local voidCol = (state.void_active and not bait.active) and GREEN or DIM
+
+    gui.void.Text       = voidTxt
+    gui.void.TextColor3 = voidCol
+    gui.ghost.Text      = "GHOST [R]  " .. (state.ghost_active and "▶ on" or "■ off")
+    gui.ghost.TextColor3= state.ghost_active and BLUE or DIM
+    gui.home.Text       = "HOME  [T]  " ..
+        (state.safePos and ("Y=%.1f"):format(state.safePos.Y) or "— no save")
+
+    gui.baitL.Text      = "BAIT  [B]  " .. (bait.active and "▶ on" or "■ off")
+                          .. (bait.active and (" | "..tostring(#bait.feed).." kills") or "")
+    gui.baitL.TextColor3= bait.active and YELLOW or DIM
+
+    gui.antiL.Text      = "ANTI  [Y]  " .. (state.anti_active and "▶ on" or "■ off")
+                          .. (state.antiSaves > 0 and (" | "..state.antiSaves.." saves") or "")
+    gui.antiL.TextColor3= state.anti_active and ORANGE or DIM
+
+    -- kill feed: tên cuối cùng
+    if #bait.feed > 0 then
+        gui.feed.Text       = "⚡ " .. table.concat(bait.feed, " · ")
+        gui.feed.TextColor3 = RED
+    else
+        gui.feed.Text = ""
+    end
+end
+
+-- ── Ghost mode ───────────────────────────────
+local function applyGhost(on)
+    local c = lp.Character
+    if not c then return end
+    for _, p in ipairs(c:GetDescendants()) do
+        if p:IsA("BasePart") or p:IsA("Decal") then
+            if on then
+                state.origTrans[p] = p.Transparency
+                p.Transparency = CFG.ghost_alpha
+            elseif state.origTrans[p] ~= nil then
+                p.Transparency = state.origTrans[p]
+            end
+        end
+    end
+    if not on then state.origTrans = {} end
+end
+
+-- ── Body mover freeze ────────────────────────
+local function freezeMovers(freeze)
+    local c = lp.Character
+    if not c then return end
+    for _, obj in ipairs(c:GetDescendants()) do
+        if obj:IsA("BodyMover") then
+            pcall(function()
+                obj.MaxForce = freeze and Vector3.zero or Vector3.new(4e5,4e5,4e5)
+            end)
+        end
+    end
+end
+
+-- ── Void lock ────────────────────────────────
+local function enterVoid()
+    local r, h = getRoot(), getHum()
+    if not r or not h then return end
+
+    local vY = workspace.FallenPartsDestroyHeight + CFG.offset
+    state.frozenCF = CFrame.new(r.Position.X, vY, r.Position.Z)
+    h.PlatformStand = true
+    freezeMovers(true)
+
+    state.lockConn = RunService.Heartbeat:Connect(function(dt)
+        local rr = getRoot()
+        if not rr then return end
+
+        if bait.active and bait.basePos then
+            -- oscillate X/Z quanh basePos để trông như đang đứng/đi lại
+            bait.t = bait.t + dt * CFG.bait_speed
+            local bx = bait.basePos.X + math.sin(bait.t) * CFG.bait_radius
+            local bz = bait.basePos.Z + math.cos(bait.t * 0.7) * CFG.bait_radius
+            state.frozenCF = CFrame.new(bx, workspace.FallenPartsDestroyHeight + CFG.offset, bz)
+        else
+            -- anti server-correction: nếu bị kéo lên > 2 studs thì re-anchor
+            if math.abs(rr.Position.Y - state.frozenCF.Position.Y) > 2 then
+                state.frozenCF = CFrame.new(
+                    rr.Position.X,
+                    workspace.FallenPartsDestroyHeight + CFG.offset,
+                    rr.Position.Z
+                )
+            end
+        end
+
+        rr.CFrame = state.frozenCF
+        zeroVelocity(rr)
+    end)
+end
+
+local function exitVoid()
+    if state.lockConn then
+        state.lockConn:Disconnect()
+        state.lockConn = nil
+    end
+    local r, h = getRoot(), getHum()
+    if not r or not h then return end
+    freezeMovers(false)
+    h.PlatformStand = false
+    state.frozenCF  = nil
+    if state.safePos then
+        r.CFrame = CFrame.new(state.safePos + Vector3.new(0, 3, 0))
+        zeroVelocity(r)
+    end
+end
+
+-- ── Safe position tracker ────────────────────
+local function startSafeTracker()
+    if state.safeConn then state.safeConn:Disconnect() end
+    state.safeConn = RunService.Heartbeat:Connect(function()
+        if state.void_active then return end
+        local r, h = getRoot(), getHum()
+        if not r or not h then return end
+        if h.FloorMaterial ~= Enum.Material.Air
+            and r.Position.Y > CFG.safe_min_y
+        then
+            state.safePos = r.Position
+            refreshGUI()
+        end
+    end)
+end
+
+startSafeTracker()
+
+-- ── Anti-void ────────────────────────────────
+-- Khi đang rơi gần kill plane (và KHÔNG ở void lock) thì kéo về safePos.
+-- Chỉ có 1 connection, sống xuyên suốt qua respawn.
+local function antiTarget()
+    if state.safePos then
+        return state.safePos + Vector3.new(0, 3, 0)
+    end
+    -- fallback: SpawnLocation đầu tiên
+    local spawn = workspace:FindFirstChildWhichIsA("SpawnLocation", true)
+    if spawn then
+        return spawn.Position + Vector3.new(0, 5, 0)
+    end
+    return nil
+end
+
+local function startAntiVoid()
+    if state.antiConn then state.antiConn:Disconnect() end
+    state.antiConn = RunService.Heartbeat:Connect(function()
+        if not state.anti_active then return end
+        if state.void_active or bait.active then return end  -- void lock chủ động → bỏ qua
+
+        local r = getRoot()
+        if not r then return end
+
+        local limit = workspace.FallenPartsDestroyHeight + CFG.anti_margin
+        if r.Position.Y > limit then return end
+
+        local now = os.clock()
+        if now - state.antiLast < CFG.anti_cooldown then return end
+
+        local target = antiTarget()
+        if not target then return end
+
+        state.antiLast = now
+        r.CFrame = CFrame.new(target)
+        zeroVelocity(r)
+        state.antiSaves = state.antiSaves + 1
+        refreshGUI()
+    end)
+end
+
+startAntiVoid()
+
+-- ── Home warp ────────────────────────────────
+local function warpHome()
+    if not state.safePos then return end
+    if state.void_active then
+        state.void_active = false
+        exitVoid()
+    end
+    local r = getRoot()
+    if not r then return end
+    r.CFrame = CFrame.new(state.safePos + Vector3.new(0, 3, 0))
+    zeroVelocity(r)
+end
+
+-- ── Bait proximity scan ───────────────────────
+-- Chạy bên trong bait loop riêng (~0.3s interval)
+local function scanVictims()
+    local myRoot = getRoot()
+    if not myRoot then return end
+    local myPos  = myRoot.Position
+    local killY  = workspace.FallenPartsDestroyHeight
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr == lp then continue end
+        local c = plr.Character
+        local pr = c and c:FindFirstChild("HumanoidRootPart")
+        if not pr then
+            bait.victims[plr] = nil
+            continue
+        end
+
+        local dist = (pr.Position - myPos).Magnitude
+        local vy   = pr.Position.Y
+
+        if dist <= CFG.bait_range then
+            local v = bait.victims[plr] or { lastY = vy, baited = false }
+
+            -- baited: rơi dưới kill plane
+            if not v.baited and vy < killY + 2 then
+                v.baited = true
+                -- thêm vào feed
+                table.insert(bait.feed, 1, plr.Name)
+                if #bait.feed > CFG.feed_max then
+                    table.remove(bait.feed)
+                end
+                refreshGUI()
+            end
+
+            v.lastY = vy
+            bait.victims[plr] = v
+        else
+            bait.victims[plr] = nil
+        end
+    end
+end
+
+-- ── Bait mode toggle ─────────────────────────
+local function enterBait()
+    local r = getRoot()
+    if not r then return end
+
+    -- void phải bật trước
+    if not state.void_active then
+        state.void_active = true
+        enterVoid()
+    end
+
+    -- lưu tâm oscillation tại vị trí hiện tại
+    bait.basePos = Vector3.new(r.Position.X, 0, r.Position.Z)
+    bait.t       = 0
+    bait.victims = {}
+
+    -- ghost OFF khi bait — phải trông bình thường với người khác
+    if state.ghost_active then
+        state.ghost_active = false
+        applyGhost(false)
+    end
+
+    -- scan loop riêng
+    bait.conn = RunService.Heartbeat:Connect(function(dt)
+        bait.scanT = bait.scanT + dt
+        if bait.scanT >= 0.3 then
+            bait.scanT = 0
+            scanVictims()
+        end
+    end)
+end
+
+local function exitBait()
+    if bait.conn then
+        bait.conn:Disconnect()
+        bait.conn = nil
+    end
+    bait.basePos = nil
+    bait.t       = 0
+    bait.scanT   = 0
+    bait.victims = {}
+end
+
+-- ── Input ────────────────────────────────────
+UserInputService.InputBegan:Connect(function(input, gpe)
+    if gpe then return end
+
+    if input.KeyCode == CFG.key_void then
+        if not getRoot() then return end
+        state.void_active = not state.void_active
+        if state.void_active then enterVoid() else
+            if bait.active then bait.active = false; exitBait() end
+            exitVoid()
+        end
+        refreshGUI()
+
+    elseif input.KeyCode == CFG.key_ghost then
+        if bait.active then return end  -- ghost bị khóa khi đang bait
+        state.ghost_active = not state.ghost_active
+        applyGhost(state.ghost_active)
+        refreshGUI()
+
+    elseif input.KeyCode == CFG.key_home then
+        if bait.active then bait.active = false; exitBait() end
+        warpHome()
+        refreshGUI()
+
+    elseif input.KeyCode == CFG.key_bait then
+        if not getRoot() then return end
+        bait.active = not bait.active
+        if bait.active then enterBait() else exitBait() end
+        refreshGUI()
+
+    elseif input.KeyCode == CFG.key_anti then
+        state.anti_active = not state.anti_active
+        refreshGUI()
+    end
+end)
+
+-- ── Respawn cleanup ──────────────────────────
+lp.CharacterAdded:Connect(function()
+    if state.lockConn then state.lockConn:Disconnect(); state.lockConn = nil end
+    if bait.conn then bait.conn:Disconnect(); bait.conn = nil end
+    state.void_active  = false
+    state.ghost_active = false
+    state.frozenCF     = nil
+    state.origTrans    = {}
+    state.antiLast     = 0
+    bait.active        = false
+    bait.basePos       = nil
+    bait.t             = 0
+    bait.victims       = {}
+    startSafeTracker()
+    startAntiVoid()
+    refreshGUI()
+end)
+
+refreshGUI()
+print("[void_stealth v2.2] loaded — E:void | R:ghost | T:home | B:bait | Y:anti-void")
