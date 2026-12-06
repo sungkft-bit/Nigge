@@ -1,0 +1,1071 @@
+-- MENU ÂM THANH v7 (Liquid Glass, file tự chứa menu bên trong)
+-- Dán toàn bộ file vào executor rồi bấm Execute
+local __BODY = [==[
+--[[
+    MENU ÂM THANH v7 - Liquid Glass + tàn ảnh + Auto Execute
+    - Âm khi click, khi chết / reset, khi nhấn phím
+    - Thanh tốc độ âm thanh (0.25x - 3x)
+    - Kính lỏng: viền sáng, ánh sáng theo chuột, núm kéo giãn khi chuyển động
+    - Kéo menu có độ nảy và tàn ảnh bám theo
+    - Bấm MENU: nút MENU vỡ (và menu nếu đang mở), sau 3 giây tự hồi
+    - Auto Execute: bật thì lần sau tự chạy, cài đặt được lưu lại
+    - RightShift: ẩn / hiện menu
+    Chỉnh ở phần CHỈNH Ở ĐÂY (DAMP nhỏ hơn = nảy nhiều hơn)
+    Chỉ dùng trong game của bạn.
+]]
+
+if _G.SoundMenuUnload then pcall(_G.SoundMenuUnload) end
+
+local fromQueue = _G.SoundMenuFromQueue
+_G.SoundMenuFromQueue = nil
+
+local Players = game:GetService("Players")
+local SoundService = game:GetService("SoundService")
+local UIS = game:GetService("UserInputService")
+local Debris = game:GetService("Debris")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local Lighting = game:GetService("Lighting")
+
+local player = Players.LocalPlayer
+while not player do
+    task.wait()
+    player = Players.LocalPlayer
+end
+
+-- ===== CHỈNH Ở ĐÂY =====
+local MIN_SPEED, MAX_SPEED = 0.25, 3   -- khoảng tốc độ âm thanh
+local BLUR = 12                        -- độ mờ nền khi mở menu (0 = tắt)
+local DRAG_K, DRAG_DAMP = 150, 9       -- độ nảy khi kéo menu và thanh tốc độ
+local POP_K, POP_DAMP = 300, 14        -- độ nảy khi bấm nút, mở / đóng menu
+local BREAK_TIME = 3                   -- menu vỡ bao lâu thì tự hồi (giây)
+local REFORM_K, REFORM_D = 220, 16     -- độ nảy khi các mảnh ghép lại
+-- =======================
+
+local MAIN_W, MAIN_H = 300, 468
+local BODY_FILE = "SoundMenu/body.lua"
+local CFG_FILE = "SoundMenu/config.json"
+local AUTO_FILE = "autoexec/SoundMenu.lua"
+local LOADER = 'loadstring(readfile("' .. BODY_FILE .. '"))()'
+local QUEUED = '_G.SoundMenuFromQueue = true\n' .. LOADER
+
+-- ===== FILE VÀ CẤU HÌNH =====
+local function ensureFolder(name)
+    if makefolder and not (isfolder and isfolder(name)) then
+        pcall(makefolder, name)
+    end
+end
+
+local function readJson(path)
+    if not (isfile and readfile and isfile(path)) then return nil end
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(readfile(path))
+    end)
+    if ok and type(data) == "table" then return data end
+    return nil
+end
+
+local cfg = _G.SoundMenuCfg or {}
+local saved = readJson(CFG_FILE) or {}
+for _, k in ipairs({ "click", "die", "key", "speed", "auto", "blur" }) do
+    if cfg[k] == nil then cfg[k] = saved[k] end
+end
+cfg.click = tostring(cfg.click or "")
+cfg.die = tostring(cfg.die or "")
+cfg.key = tostring(cfg.key or "")
+cfg.speed = tonumber(cfg.speed) or 1
+cfg.auto = cfg.auto == true
+cfg.blur = cfg.blur ~= false -- mặc định bật
+_G.SoundMenuCfg = cfg
+
+-- Chạy tự động (từ hàng đợi khi đổi map) mà đang tắt Auto Execute thì thôi
+if fromQueue and not cfg.auto then return end
+
+local function saveConfig()
+    if not writefile then return end
+    ensureFolder("SoundMenu")
+    pcall(writefile, CFG_FILE, HttpService:JSONEncode(cfg))
+end
+
+local function setAuto(on)
+    if on then
+        if not (writefile and readfile) then
+            return false, "Executor này không hỗ trợ auto execute"
+        end
+        local src = _G.SoundMenuBody
+        if not src and not (isfile and isfile(BODY_FILE)) then
+            return false, "Hãy chạy lại file gốc rồi bật lại"
+        end
+        ensureFolder("SoundMenu")
+        ensureFolder("autoexec")
+        if src then
+            pcall(writefile, BODY_FILE, src)
+        end
+        pcall(writefile, AUTO_FILE, LOADER)
+        if queue_on_teleport then
+            pcall(queue_on_teleport, QUEUED)
+        end
+    elseif delfile and isfile and isfile(AUTO_FILE) then
+        pcall(delfile, AUTO_FILE)
+    end
+    cfg.auto = on
+    saveConfig()
+    return true
+end
+
+local conns, diedConn = {}, nil
+
+-- Bảng màu Liquid Glass (đổi tùy thích)
+local C = {
+    white = Color3.new(1, 1, 1),
+    glassHi = Color3.fromRGB(96, 108, 168),
+    glass = Color3.fromRGB(14, 16, 32),
+    field = Color3.fromRGB(6, 8, 20),
+    accent = Color3.fromRGB(120, 175, 255),
+    accent2 = Color3.fromRGB(195, 135, 255),
+    green = Color3.fromRGB(95, 235, 180),
+    red = Color3.fromRGB(255, 112, 132),
+    grey = Color3.fromRGB(124, 132, 170),
+    text = Color3.fromRGB(250, 251, 255),
+    sub = Color3.fromRGB(196, 204, 236),
+}
+
+-- Lò xo: x đuổi theo t, v là vận tốc
+local function spring(x, k, damp)
+    return { x = x, v = 0, t = x, k = k, d = damp }
+end
+
+local function step(s, dt)
+    s.v = s.v + ((s.t - s.x) * s.k - s.v * s.d) * dt
+    s.x = s.x + s.v * dt
+end
+
+local function new(class, props, parent)
+    local obj = Instance.new(class)
+    for k, v in pairs(props) do
+        obj[k] = v
+    end
+    obj.Parent = parent
+    return obj
+end
+
+local function corner(parent, r)
+    return new("UICorner", { CornerRadius = UDim.new(0, r or 8) }, parent)
+end
+
+local function stroke(parent, color, thickness, transparency)
+    return new("UIStroke", {
+        Color = color,
+        Thickness = thickness or 1,
+        Transparency = transparency or 0.5,
+    }, parent)
+end
+
+local function tween(obj, props, time)
+    TweenService:Create(obj, TweenInfo.new(time or 0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+end
+
+-- Kính: nền trong suốt, sáng phía trên, viền sáng
+local function glass(props, parent, radius, bgT, strokeT)
+    props.BackgroundColor3 = C.white
+    props.BackgroundTransparency = bgT
+    props.BorderSizePixel = 0
+    local f = new("Frame", props, parent)
+    corner(f, radius)
+    new("UIGradient", {
+        Color = ColorSequence.new(C.glassHi, C.glass),
+        Transparency = NumberSequence.new(0.1, 0.35),
+        Rotation = 90,
+    }, f)
+    stroke(f, C.white, 1, strokeT)
+    return f
+end
+
+local function isPress(input)
+    return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+end
+
+local function isMove(input)
+    return input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch
+end
+
+local function clean(txt)
+    return txt:match("%d+") or ""
+end
+
+local function play(id)
+    if not id or id == "" then return end
+    local s = new("Sound", {
+        SoundId = "rbxassetid://" .. id,
+        Volume = 1,
+        PlaybackSpeed = cfg.speed,
+    }, SoundService)
+    s.Ended:Connect(function() s:Destroy() end)
+    s:Play()
+    Debris:AddItem(s, 60)
+end
+
+-- Nút nảy: phình nhẹ khi trỏ vào, co lại khi bấm, nảy khi thả
+local pops = {}
+local function addPop(obj)
+    local p = { ui = new("UIScale", { Scale = 1 }, obj), s = spring(1, POP_K, POP_DAMP) }
+    table.insert(pops, p)
+    return p
+end
+
+local function bindPop(b)
+    local p = addPop(b)
+    b.MouseEnter:Connect(function() p.s.t = 1.05 end)
+    b.MouseLeave:Connect(function() p.s.t = 1 end)
+    b.MouseButton1Down:Connect(function() p.s.t = 0.9 end)
+    b.MouseButton1Up:Connect(function() p.s.t = 1 end)
+    return p
+end
+
+local function hover(b, t)
+    local base = b.BackgroundTransparency
+    b.MouseEnter:Connect(function() tween(b, { BackgroundTransparency = t }, 0.15) end)
+    b.MouseLeave:Connect(function() tween(b, { BackgroundTransparency = base }, 0.2) end)
+end
+
+-- ===== GIAO DIỆN LIQUID GLASS =====
+local gui = new("ScreenGui", {
+    Name = "SoundMenu",
+    ResetOnSpawn = false,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, player:WaitForChild("PlayerGui"))
+
+-- bóng mềm và hào quang (nằm dưới menu)
+local shadow2 = new("Frame", {
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.fromScale(0.5, 0.5),
+    Size = UDim2.fromOffset(MAIN_W + 44, MAIN_H + 44),
+    BackgroundColor3 = Color3.new(0, 0, 0),
+    BackgroundTransparency = 0.9,
+    BorderSizePixel = 0,
+}, gui)
+corner(shadow2, 40)
+local shadow2Scale = new("UIScale", { Scale = 0.6 }, shadow2)
+
+local shadow = new("Frame", {
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.fromScale(0.5, 0.5),
+    Size = UDim2.fromOffset(MAIN_W + 12, MAIN_H + 12),
+    BackgroundColor3 = Color3.new(0, 0, 0),
+    BackgroundTransparency = 0.68,
+    BorderSizePixel = 0,
+}, gui)
+corner(shadow, 32)
+local shadowScale = new("UIScale", { Scale = 0.6 }, shadow)
+
+local glow = new("Frame", {
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.fromScale(0.5, 0.5),
+    Size = UDim2.fromOffset(MAIN_W + 26, MAIN_H + 26),
+    BackgroundColor3 = C.white,
+    BackgroundTransparency = 0.93,
+    BorderSizePixel = 0,
+}, gui)
+corner(glow, 36)
+new("UIGradient", { Color = ColorSequence.new(C.accent, C.accent2), Rotation = 45 }, glow)
+local glowScale = new("UIScale", { Scale = 0.6 }, glow)
+
+-- tàn ảnh: các bản mờ bám theo sau menu khi kéo
+local ghosts = {}
+local GHOST_K = { 150, 95, 55 }
+local GHOST_A = { 0.3, 0.18, 0.09 }
+for i = 1, 3 do
+    local k = GHOST_K[i]
+    local damp = 2 * math.sqrt(k) * 0.85
+    local g = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0.5, 0.5),
+        Size = UDim2.fromOffset(MAIN_W, MAIN_H),
+        BackgroundColor3 = Color3.fromRGB(200, 215, 255),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+    }, gui)
+    corner(g, 30)
+    table.insert(ghosts, {
+        frame = g,
+        edgeLine = stroke(g, C.white, 1, 1),
+        scale = new("UIScale", { Scale = 0.6 }, g),
+        x = spring(0, k, damp),
+        y = spring(0, k, damp),
+        r = spring(0, k, damp),
+        alpha = GHOST_A[i],
+    })
+end
+local act = 0 -- độ mạnh tàn ảnh (0 = đứng yên)
+
+-- menu chính: kính tối, bo tròn lớn
+local main = new("Frame", {
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.fromScale(0.5, 0.5),
+    Size = UDim2.fromOffset(MAIN_W, MAIN_H),
+    BackgroundColor3 = C.white,
+    BackgroundTransparency = 0.22,
+    BorderSizePixel = 0,
+    Active = true,
+}, gui)
+corner(main, 30)
+new("UIGradient", {
+    Color = ColorSequence.new(Color3.fromRGB(78, 88, 140), Color3.fromRGB(12, 14, 28)),
+    Transparency = NumberSequence.new(0.02, 0.32),
+    Rotation = 90,
+}, main)
+stroke(main, C.white, 1.5, 0.4)
+local mainScale = new("UIScale", { Scale = 0.6 }, main)
+
+-- ánh sáng lấp lánh phía trên trái (di chuyển theo chuột)
+local gloss = new("Frame", {
+    Position = UDim2.fromOffset(14, 14),
+    Size = UDim2.fromOffset(MAIN_W * 0.62, MAIN_H * 0.3),
+    BackgroundColor3 = C.white,
+    BackgroundTransparency = 0.9,
+    BorderSizePixel = 0,
+}, main)
+corner(gloss, 24)
+new("UIGradient", { Transparency = NumberSequence.new(0, 1), Rotation = 60 }, gloss)
+
+-- viền trong (cảm giác khúc xạ của kính)
+local rim = new("Frame", {
+    Position = UDim2.fromOffset(3, 3),
+    Size = UDim2.new(1, -6, 1, -6),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+}, main)
+corner(rim, 27)
+stroke(rim, C.white, 1, 0.8)
+
+-- đường sáng mép trên
+local edge = new("Frame", {
+    Size = UDim2.new(1, -60, 0, 1),
+    Position = UDim2.fromOffset(30, 1),
+    BackgroundColor3 = C.white,
+    BorderSizePixel = 0,
+}, main)
+new("UIGradient", {
+    Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 1),
+        NumberSequenceKeypoint.new(0.5, 0.1),
+        NumberSequenceKeypoint.new(1, 1),
+    }),
+}, edge)
+
+-- tiêu đề và phụ đề
+local title = new("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 20),
+    Position = UDim2.fromOffset(0, 12),
+    BackgroundTransparency = 1,
+    Active = true,
+    Text = "MENU ÂM THANH",
+    Font = Enum.Font.GothamBlack,
+    TextSize = 17,
+    TextColor3 = C.white,
+    TextStrokeTransparency = 0.5,
+}, main)
+local titleGrad = new("UIGradient", { Color = ColorSequence.new(C.accent, C.accent2) }, title)
+
+new("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 14),
+    Position = UDim2.fromOffset(0, 32),
+    BackgroundTransparency = 1,
+    Text = "RightShift hoặc nút MENU để ẩn / hiện",
+    Font = Enum.Font.Gotham,
+    TextSize = 11,
+    TextColor3 = C.sub,
+}, main)
+
+local divider = new("Frame", {
+    Size = UDim2.new(1, -48, 0, 1),
+    Position = UDim2.fromOffset(24, 50),
+    BackgroundColor3 = C.white,
+    BackgroundTransparency = 0.7,
+    BorderSizePixel = 0,
+}, main)
+new("UIGradient", { Color = ColorSequence.new(C.accent, C.accent2) }, divider)
+
+-- thẻ kính: nhóm các mục
+glass({ Position = UDim2.fromOffset(12, 58), Size = UDim2.new(1, -24, 0, 172) }, main, 22, 0.86, 0.6)
+glass({ Position = UDim2.fromOffset(12, 240), Size = UDim2.new(1, -24, 0, 58) }, main, 22, 0.86, 0.6)
+glass({ Position = UDim2.fromOffset(12, 308), Size = UDim2.new(1, -24, 0, 80) }, main, 22, 0.86, 0.6)
+
+-- chấm màu + tên mục
+local function row(y, text, color)
+    local dot = new("Frame", {
+        Size = UDim2.fromOffset(8, 8),
+        Position = UDim2.fromOffset(24, y + 4),
+        BackgroundColor3 = color,
+        BorderSizePixel = 0,
+    }, main)
+    corner(dot, 4)
+    new("TextLabel", {
+        Size = UDim2.new(1, -50, 0, 16),
+        Position = UDim2.fromOffset(38, y),
+        BackgroundTransparency = 1,
+        Text = text,
+        Font = Enum.Font.GothamMedium,
+        TextSize = 13,
+        TextColor3 = C.sub,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, main)
+end
+
+-- ô nhập ID (viên thuốc)
+local function glassBox(y, text)
+    local b = new("TextBox", {
+        Size = UDim2.new(1, -48, 0, 30),
+        Position = UDim2.fromOffset(24, y),
+        BackgroundColor3 = C.field,
+        BackgroundTransparency = 0.3,
+        BorderSizePixel = 0,
+        Text = text,
+        PlaceholderText = "Nhập ID hoặc link...",
+        PlaceholderColor3 = C.sub,
+        TextColor3 = C.text,
+        Font = Enum.Font.Gotham,
+        TextSize = 14,
+        ClearTextOnFocus = false,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, main)
+    corner(b, 15)
+    new("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) }, b)
+    local s = stroke(b, C.white, 1, 0.65)
+    b.Focused:Connect(function() tween(s, { Transparency = 0, Color = C.accent }, 0.2) end)
+    b.FocusLost:Connect(function() tween(s, { Transparency = 0.65, Color = C.white }, 0.2) end)
+    return b
+end
+
+row(70, "Âm khi click", C.accent)
+local clickBox = glassBox(88, cfg.click)
+row(122, "Âm khi chết / reset", C.red)
+local dieBox = glassBox(140, cfg.die)
+row(174, "Âm khi nhấn phím", C.accent2)
+local keyBox = glassBox(192, cfg.key)
+
+-- tốc độ âm thanh
+row(250, "Tốc độ âm thanh", C.green)
+local speedVal = new("TextLabel", {
+    Size = UDim2.new(1, -48, 0, 16),
+    Position = UDim2.fromOffset(24, 250),
+    BackgroundTransparency = 1,
+    Text = "",
+    Font = Enum.Font.GothamBold,
+    TextSize = 13,
+    TextColor3 = C.accent,
+    TextStrokeColor3 = C.accent,
+    TextStrokeTransparency = 0.6,
+    TextXAlignment = Enum.TextXAlignment.Right,
+}, main)
+
+local bar = new("Frame", {
+    Size = UDim2.new(1, -48, 0, 8),
+    Position = UDim2.fromOffset(24, 275),
+    BackgroundColor3 = C.field,
+    BackgroundTransparency = 0.3,
+    BorderSizePixel = 0,
+}, main)
+corner(bar, 4)
+local fill = new("Frame", { BackgroundColor3 = C.white, BorderSizePixel = 0 }, bar)
+corner(fill, 4)
+new("UIGradient", { Color = ColorSequence.new(C.accent, C.accent2) }, fill)
+-- vạch đánh dấu tốc độ 1x
+new("Frame", {
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Size = UDim2.fromOffset(2, 12),
+    Position = UDim2.fromScale((1 - MIN_SPEED) / (MAX_SPEED - MIN_SPEED), 0.5),
+    BackgroundColor3 = C.white,
+    BackgroundTransparency = 0.45,
+    BorderSizePixel = 0,
+}, bar)
+local knob = new("Frame", {
+    Size = UDim2.fromOffset(16, 16),
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    BackgroundColor3 = C.white,
+    BorderSizePixel = 0,
+}, bar)
+corner(knob, 8)
+stroke(knob, C.accent, 1.5, 0.2)
+local knobPop = addPop(knob)
+local hit = new("TextButton", {
+    Size = UDim2.new(1, -48, 0, 22),
+    Position = UDim2.fromOffset(24, 268),
+    BackgroundTransparency = 1,
+    Text = "",
+    AutoButtonColor = false,
+}, main)
+
+-- Auto Execute (công tắc viên thuốc)
+row(323, "Auto Execute", C.accent2)
+local switchBtn = new("TextButton", {
+    Position = UDim2.fromOffset(230, 320),
+    Size = UDim2.fromOffset(46, 22),
+    BackgroundColor3 = C.field,
+    BackgroundTransparency = 0.3,
+    BorderSizePixel = 0,
+    Text = "",
+    AutoButtonColor = false,
+}, main)
+corner(switchBtn, 11)
+stroke(switchBtn, C.white, 1, 0.65)
+local swOn = new("Frame", {
+    Size = UDim2.fromScale(1, 1),
+    BackgroundColor3 = C.white,
+    BackgroundTransparency = cfg.auto and 0 or 1,
+    BorderSizePixel = 0,
+}, switchBtn)
+corner(swOn, 11)
+new("UIGradient", { Color = ColorSequence.new(C.accent, C.accent2) }, swOn)
+local swKnob = new("Frame", {
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Size = UDim2.fromOffset(16, 16),
+    Position = UDim2.fromOffset(11, 11),
+    BackgroundColor3 = C.white,
+    BorderSizePixel = 0,
+}, switchBtn)
+corner(swKnob, 8)
+local kn = spring(cfg.auto and 27 or 3, POP_K, POP_DAMP)
+bindPop(switchBtn)
+
+-- Làm mờ nền (công tắc viên thuốc)
+row(357, "Làm mờ nền (Blur)", C.accent)
+local blurBtn = new("TextButton", {
+    Position = UDim2.fromOffset(230, 354),
+    Size = UDim2.fromOffset(46, 22),
+    BackgroundColor3 = C.field,
+    BackgroundTransparency = 0.3,
+    BorderSizePixel = 0,
+    Text = "",
+    AutoButtonColor = false,
+}, main)
+corner(blurBtn, 11)
+stroke(blurBtn, C.white, 1, 0.65)
+local blurOnFrame = new("Frame", {
+    Size = UDim2.fromScale(1, 1),
+    BackgroundColor3 = C.white,
+    BackgroundTransparency = cfg.blur and 0 or 1,
+    BorderSizePixel = 0,
+}, blurBtn)
+corner(blurOnFrame, 11)
+new("UIGradient", { Color = ColorSequence.new(C.accent, C.accent2) }, blurOnFrame)
+local blurKnob = new("Frame", {
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Size = UDim2.fromOffset(16, 16),
+    Position = UDim2.fromOffset(11, 11),
+    BackgroundColor3 = C.white,
+    BorderSizePixel = 0,
+}, blurBtn)
+corner(blurKnob, 8)
+local kb = spring(cfg.blur and 27 or 3, POP_K, POP_DAMP)
+bindPop(blurBtn)
+
+-- nút viên thuốc kính
+local function btn(x, text, c1, c2)
+    local b = new("TextButton", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Size = UDim2.fromOffset(84, 32),
+        Position = UDim2.fromOffset(x + 42, 414),
+        BackgroundColor3 = C.white,
+        BackgroundTransparency = 0.12,
+        BorderSizePixel = 0,
+        Text = text,
+        Font = Enum.Font.GothamBold,
+        TextSize = 14,
+        TextColor3 = C.text,
+        TextStrokeTransparency = 0.7,
+        AutoButtonColor = false,
+    }, main)
+    corner(b, 16)
+    new("UIGradient", { Color = ColorSequence.new(c1, c2), Rotation = 90 }, b)
+    stroke(b, C.white, 1, 0.55)
+    local hl = new("Frame", {
+        Size = UDim2.new(1, -8, 0.5, 0),
+        Position = UDim2.fromOffset(4, 2),
+        BackgroundColor3 = C.white,
+        BackgroundTransparency = 0.82,
+        BorderSizePixel = 0,
+    }, b)
+    corner(hl, 14)
+    new("UIGradient", { Transparency = NumberSequence.new(0, 1), Rotation = 90 }, hl)
+    hover(b, 0)
+    bindPop(b)
+    return b
+end
+local saveBtn = btn(12, "Lưu", C.green, C.accent)
+local clearBtn = btn(108, "Xóa", C.red, Color3.fromRGB(190, 55, 85))
+local closeBtn = btn(204, "Đóng", C.grey, Color3.fromRGB(70, 74, 100))
+
+-- thông báo viên thuốc
+local toast = new("Frame", {
+    Position = UDim2.fromOffset(12, 438),
+    Size = UDim2.new(1, -24, 0, 22),
+    BackgroundColor3 = C.field,
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+}, main)
+corner(toast, 11)
+local toastStroke = stroke(toast, C.white, 1, 1)
+local toastDot = new("Frame", {
+    AnchorPoint = Vector2.new(0, 0.5),
+    Position = UDim2.new(0, 12, 0.5, 0),
+    Size = UDim2.fromOffset(8, 8),
+    BackgroundColor3 = C.green,
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+}, toast)
+corner(toastDot, 4)
+local toastText = new("TextLabel", {
+    Position = UDim2.fromOffset(28, 0),
+    Size = UDim2.new(1, -36, 1, 0),
+    BackgroundTransparency = 1,
+    Text = "",
+    Font = Enum.Font.GothamMedium,
+    TextSize = 12,
+    TextColor3 = C.text,
+    TextTransparency = 1,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, toast)
+
+local flashId = 0
+local function flash(msg, color)
+    flashId = flashId + 1
+    local id = flashId
+    toastText.Text = msg
+    toastDot.BackgroundColor3 = color
+    toast.Position = UDim2.fromOffset(12, 446)
+    tween(toast, { Position = UDim2.fromOffset(12, 438), BackgroundTransparency = 0.25 }, 0.3)
+    tween(toastStroke, { Transparency = 0.55 }, 0.3)
+    tween(toastDot, { BackgroundTransparency = 0 }, 0.3)
+    tween(toastText, { TextTransparency = 0 }, 0.3)
+    task.delay(1.6, function()
+        if id ~= flashId then return end
+        tween(toast, { BackgroundTransparency = 1 }, 0.3)
+        tween(toastStroke, { Transparency = 1 }, 0.3)
+        tween(toastDot, { BackgroundTransparency = 1 }, 0.3)
+        tween(toastText, { TextTransparency = 1 }, 0.3)
+    end)
+end
+
+-- nút MENU kính (luôn hiện)
+local toggleBtn = new("TextButton", {
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Size = UDim2.fromOffset(74, 28),
+    Position = UDim2.fromOffset(46, 24),
+    BackgroundColor3 = C.white,
+    BackgroundTransparency = 0.12,
+    BorderSizePixel = 0,
+    Text = "MENU",
+    Font = Enum.Font.GothamBlack,
+    TextSize = 12,
+    TextColor3 = C.white,
+    AutoButtonColor = false,
+}, gui)
+corner(toggleBtn, 14)
+new("UIGradient", { Color = ColorSequence.new(C.accent, C.accent2) }, toggleBtn)
+stroke(toggleBtn, C.white, 1, 0.5)
+hover(toggleBtn, 0)
+bindPop(toggleBtn)
+
+-- ===== MỞ / ĐÓNG =====
+local open = true
+local broken = false -- đang vỡ, chờ tự hồi
+local openS = spring(0.6, POP_K, POP_DAMP)
+openS.t = 1
+local bulge = spring(1, POP_K, POP_DAMP) -- kính phồng nhẹ khi kéo nhanh
+local camera = workspace.CurrentCamera or workspace:WaitForChild("CurrentCamera", 5)
+local blur = new("BlurEffect", { Size = cfg.blur and BLUR or 0, Enabled = BLUR > 0 }, Lighting)
+local function setBlur(on)
+    if not blur then return end
+    blur.Enabled = BLUR > 0
+    tween(blur, { Size = (on and cfg.blur) and BLUR or 0 }, 0.25)
+end
+
+local function toggle()
+    if broken then return end
+    open = not open
+    if open then
+        main.Visible = true
+        openS.t = 1
+    else
+        openS.t = 0.6
+        task.delay(0.2, function()
+            if not open then main.Visible = false end
+        end)
+    end
+    setBlur(open)
+end
+
+-- ===== TỐC ĐỘ =====
+local kx = spring(0, DRAG_K, DRAG_DAMP) -- vị trí nút trượt, có độ nảy
+
+local function setSpeed(speed)
+    speed = math.clamp(math.floor(speed * 20 + 0.5) / 20, MIN_SPEED, MAX_SPEED)
+    cfg.speed = speed
+    kx.t = (speed - MIN_SPEED) / (MAX_SPEED - MIN_SPEED)
+    speedVal.Text = string.format("%.2fx", speed)
+end
+setSpeed(cfg.speed)
+
+local sliding = false
+local function slideTo(x)
+    local w = hit.AbsoluteSize.X
+    if w <= 0 then return end
+    local r = math.clamp((x - hit.AbsolutePosition.X) / w, 0, 1)
+    setSpeed(MIN_SPEED + r * (MAX_SPEED - MIN_SPEED))
+end
+
+-- ===== LOGIC =====
+saveBtn.MouseButton1Click:Connect(function()
+    cfg.click, cfg.die, cfg.key = clean(clickBox.Text), clean(dieBox.Text), clean(keyBox.Text)
+    clickBox.Text, dieBox.Text, keyBox.Text = cfg.click, cfg.die, cfg.key
+    saveConfig()
+    flash("Đã lưu!", C.green)
+end)
+
+clearBtn.MouseButton1Click:Connect(function()
+    cfg.click, cfg.die, cfg.key = "", "", ""
+    clickBox.Text, dieBox.Text, keyBox.Text = "", "", ""
+    saveConfig()
+    flash("Đã xóa các ID âm thanh", C.red)
+end)
+
+switchBtn.MouseButton1Click:Connect(function()
+    local ok, msg = setAuto(not cfg.auto)
+    if not ok then
+        flash(msg, C.red)
+        return
+    end
+    kn.t = cfg.auto and 27 or 3
+    tween(swOn, { BackgroundTransparency = cfg.auto and 0 or 1 }, 0.25)
+    if cfg.auto then
+        flash("Auto Execute BẬT: lần sau tự chạy", C.green)
+    else
+        flash("Auto Execute TẮT", C.red)
+    end
+end)
+
+blurBtn.MouseButton1Click:Connect(function()
+    cfg.blur = not cfg.blur
+    kb.t = cfg.blur and 27 or 3
+    tween(blurOnFrame, { BackgroundTransparency = cfg.blur and 0 or 1 }, 0.25)
+    setBlur(open and not broken)
+    saveConfig()
+    if cfg.blur then
+        flash("Blur BẬT", C.green)
+    else
+        flash("Blur TẮT", C.red)
+    end
+end)
+
+table.insert(conns, UIS.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if input.KeyCode == Enum.KeyCode.RightShift then
+        toggle()
+    elseif input.UserInputType == Enum.UserInputType.Keyboard then
+        play(cfg.key)
+    elseif isPress(input) then
+        play(cfg.click)
+    end
+end))
+
+local function onChar(char)
+    local hum = char:WaitForChild("Humanoid", 10)
+    if diedConn then diedConn:Disconnect() end
+    if hum then
+        diedConn = hum.Died:Connect(function() play(cfg.die) end)
+    end
+end
+if player.Character then task.spawn(onChar, player.Character) end
+table.insert(conns, player.CharacterAdded:Connect(onChar))
+
+-- ===== ĐỘ NẢY KHI DI CHUYỂN =====
+local sx, sy = spring(0, DRAG_K, DRAG_DAMP), spring(0, DRAG_K, DRAG_DAMP)
+local rot = spring(0, 120, 10)
+
+local function clampOffset(x, y)
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+    local maxX = math.max(0, (vp.X - MAIN_W) / 2)
+    local maxY = math.max(0, (vp.Y - MAIN_H) / 2)
+    return math.clamp(x, -maxX, maxX), math.clamp(y, -maxY, maxY)
+end
+
+local dragging, dragFrom, baseX, baseY = false, nil, 0, 0
+table.insert(conns, title.InputBegan:Connect(function(input)
+    if isPress(input) then
+        dragging = true
+        dragFrom = input.Position
+        baseX, baseY = sx.t, sy.t
+    end
+end))
+
+table.insert(conns, hit.InputBegan:Connect(function(input)
+    if isPress(input) then
+        sliding = true
+        knobPop.s.t = 1.3
+        slideTo(input.Position.X)
+    end
+end))
+
+table.insert(conns, UIS.InputChanged:Connect(function(input)
+    if not isMove(input) then return end
+    if dragging then
+        local d = input.Position - dragFrom
+        sx.t, sy.t = clampOffset(baseX + d.X, baseY + d.Y)
+    end
+    if sliding then
+        slideTo(input.Position.X)
+    end
+end))
+
+table.insert(conns, UIS.InputEnded:Connect(function(input)
+    if not isPress(input) then return end
+    dragging = false
+    if sliding then
+        sliding = false
+        knobPop.s.t = 1
+        saveConfig()
+    end
+end))
+
+-- ===== MENU VỠ RỒI TỰ HỒI =====
+local breakState = nil -- nil | "burst" | "reform"
+local breakAt, reformAt = 0, 0
+local shards = {}      -- các mảnh đang bay
+
+local function spawnShards(baseFn, W, H, cols, rows, power, c1, c2)
+    local cw, ch = W / cols, H / rows
+    for j = 0, rows - 1 do
+        for i = 0, cols - 1 do
+            local hx = -W / 2 + (i + 0.5) * cw
+            local hy = -H / 2 + (j + 0.5) * ch
+            local len = math.max(1, math.sqrt(hx * hx + hy * hy))
+            local spd = power * (0.8 + math.random() * 0.4)
+            local tile = new("Frame", {
+                AnchorPoint = Vector2.new(0.5, 0.5),
+                Size = UDim2.fromOffset(cw - 3, ch - 3),
+                Position = baseFn() + UDim2.fromOffset(hx, hy),
+                BackgroundColor3 = c1:Lerp(c2, math.random()),
+                BackgroundTransparency = 0.2,
+                BorderSizePixel = 0,
+            }, gui)
+            corner(tile, 6)
+            stroke(tile, C.white, 1, 0.5)
+            table.insert(shards, {
+                frame = tile,
+                base = baseFn,
+                hx = hx,
+                hy = hy,
+                x = hx,
+                y = hy,
+                r = 0,
+                vx = hx / len * spd + (math.random() - 0.5) * 60,
+                vy = hy / len * spd + (math.random() - 0.5) * 60,
+                vr = (math.random() - 0.5) * 360,
+                ph = math.random() * 6.28,
+                mode = "burst",
+            })
+        end
+    end
+end
+
+local function breakMenu()
+    broken = true
+    breakState = "burst"
+    breakAt = os.clock()
+    if open then
+        spawnShards(function() return UDim2.new(0.5, sx.x, 0.5, sy.x) end, MAIN_W, MAIN_H, 4, 5, 260,
+            Color3.fromRGB(70, 80, 130), Color3.fromRGB(16, 18, 34))
+    end
+    open = true -- sẽ hiện lại khi tự hồi
+    main.Visible = false
+    setBlur(false) -- menu đang vỡ thì không làm mờ nền
+    toggleBtn.Visible = false
+    spawnShards(function() return UDim2.fromOffset(46, 24) end, 74, 28, 3, 2, 140,
+        C.accent, C.accent2)
+end
+
+local function finishBreak()
+    for _, rec in ipairs(shards) do
+        rec.frame:Destroy()
+    end
+    shards = {}
+    breakState = nil
+    broken = false
+    open = true
+    main.Visible = true
+    setBlur(true)
+    openS.x = 0.9
+    openS.v = 0
+    openS.t = 1
+    toggleBtn.Visible = true
+end
+
+toggleBtn.MouseButton1Click:Connect(function()
+    if broken then return end
+    breakMenu()
+end)
+
+-- ===== CẬP NHẬT MỖI KHUNG HÌNH =====
+table.insert(conns, RunService.RenderStepped:Connect(function(dt)
+    dt = math.min(dt, 1 / 30)
+    local now = os.clock()
+
+    -- vị trí và độ nghiêng của menu
+    step(sx, dt)
+    step(sy, dt)
+    local pos = UDim2.new(0.5, sx.x, 0.5, sy.x)
+    main.Position = pos
+    glow.Position = pos
+    shadow.Position = UDim2.new(0.5, sx.x, 0.5, sy.x + 10)
+    shadow2.Position = UDim2.new(0.5, sx.x, 0.5, sy.x + 18)
+
+    rot.t = math.clamp(sx.v * 0.004, -4, 4)
+    step(rot, dt)
+    main.Rotation = rot.x
+    glow.Rotation = rot.x
+    shadow.Rotation = rot.x
+    shadow2.Rotation = rot.x
+
+    -- kính lỏng phồng nhẹ khi kéo nhanh
+    local spd = math.sqrt(sx.v * sx.v + sy.v * sy.v)
+    bulge.t = 1 + math.clamp(spd * 0.00005, 0, 0.035)
+    step(bulge, dt)
+
+    -- mở / đóng
+    step(openS, dt)
+    local sc = math.max(openS.x, 0.01) * bulge.x
+    mainScale.Scale = sc
+    glowScale.Scale = sc
+    shadowScale.Scale = sc
+    shadow2Scale.Scale = sc
+    glow.Visible = main.Visible
+    shadow.Visible = main.Visible
+    shadow2.Visible = main.Visible
+
+    -- tàn ảnh
+    act = act + (math.clamp(spd / 260, 0, 1) - act) * math.min(1, dt * 8)
+    for _, g in ipairs(ghosts) do
+        g.x.t, g.y.t, g.r.t = sx.x, sy.x, rot.x
+        step(g.x, dt)
+        step(g.y, dt)
+        step(g.r, dt)
+        g.frame.Position = UDim2.new(0.5, g.x.x, 0.5, g.y.x)
+        g.frame.Rotation = g.r.x
+        g.frame.Visible = main.Visible
+        g.frame.BackgroundTransparency = 1 - g.alpha * act
+        g.edgeLine.Transparency = 1 - 0.6 * act
+        g.scale.Scale = sc
+    end
+
+    -- ánh sáng lấp lánh đuổi theo chuột
+    local m = UIS:GetMouseLocation()
+    local vp = (camera and camera.ViewportSize) or Vector2.new(1920, 1080)
+    local lx = math.clamp((m.X - (vp.X / 2 + sx.x)) / 300, -1, 1)
+    local ly = math.clamp((m.Y - (vp.Y / 2 + sy.x)) / 300, -1, 1)
+    gloss.Position = UDim2.fromOffset(14 + lx * 10, 14 + ly * 6)
+
+    -- hiệu ứng sống động
+    glow.BackgroundTransparency = 0.93 + math.sin(now * 1.6) * 0.015
+    titleGrad.Offset = Vector2.new(math.sin(now * 1.2) * 0.5, 0)
+
+    -- thanh tốc độ: núm kéo giãn theo chuyển động
+    step(kx, dt)
+    fill.Size = UDim2.fromScale(math.clamp(kx.x, 0, 1), 1)
+    knob.Position = UDim2.fromScale(kx.x, 0.5)
+    knob.Size = UDim2.fromOffset(16 + math.clamp(math.abs(kx.v) * 6, 0, 8), 16)
+
+    -- công tắc Auto Execute: núm kéo giãn
+    step(kn, dt)
+    swKnob.Position = UDim2.fromOffset(kn.x + 8, 11)
+    swKnob.Size = UDim2.fromOffset(16 + math.clamp(math.abs(kn.v) * 0.02, 0, 6), 16)
+
+    -- công tắc Blur: núm kéo giãn
+    step(kb, dt)
+    blurKnob.Position = UDim2.fromOffset(kb.x + 8, 11)
+    blurKnob.Size = UDim2.fromOffset(16 + math.clamp(math.abs(kb.v) * 0.02, 0, 6), 16)
+
+    -- nút nảy
+    for _, p in ipairs(pops) do
+        step(p.s, dt)
+        p.ui.Scale = p.s.x
+    end
+
+    -- mảnh vỡ: bay ra rồi lơ lửng, sau đó ghép lại
+    for _, rec in ipairs(shards) do
+        if rec.mode == "burst" then
+            local k = math.max(0, 1 - 2.2 * dt)
+            rec.vx = rec.vx * k
+            rec.vy = rec.vy * k
+            rec.vr = rec.vr * math.max(0, 1 - 1.5 * dt)
+            rec.x = rec.x + rec.vx * dt
+            rec.y = rec.y + rec.vy * dt
+            rec.r = rec.r + rec.vr * dt
+            rec.frame.Position = rec.base() + UDim2.fromOffset(
+                rec.x + math.sin(now * 1.3 + rec.ph) * 3,
+                rec.y + math.cos(now * 1.1 + rec.ph) * 3
+            )
+            rec.frame.Rotation = rec.r
+        else
+            step(rec.px, dt)
+            step(rec.py, dt)
+            step(rec.pr, dt)
+            rec.frame.Position = rec.base() + UDim2.fromOffset(rec.px.x, rec.py.x)
+            rec.frame.Rotation = rec.pr.x
+        end
+    end
+
+    if breakState == "burst" and now - breakAt >= BREAK_TIME then
+        breakState = "reform"
+        reformAt = now
+        for _, rec in ipairs(shards) do
+            rec.mode = "reform"
+            rec.px = spring(rec.x, REFORM_K, REFORM_D)
+            rec.px.v = rec.vx
+            rec.px.t = rec.hx
+            rec.py = spring(rec.y, REFORM_K, REFORM_D)
+            rec.py.v = rec.vy
+            rec.py.t = rec.hy
+            rec.pr = spring(rec.r, REFORM_K, REFORM_D)
+            rec.pr.v = rec.vr
+            rec.pr.t = 0
+        end
+    elseif breakState == "reform" and now - reformAt >= 0.6 then
+        finishBreak()
+    end
+end))
+
+-- Đóng: tắt hẳn script và xóa menu
+local function unload()
+    for _, c in ipairs(conns) do
+        pcall(function() c:Disconnect() end)
+    end
+    conns = {}
+    if diedConn then
+        pcall(function() diedConn:Disconnect() end)
+        diedConn = nil
+    end
+    if blur then
+        blur.Enabled = false
+        pcall(function() blur:Destroy() end)
+        blur = nil
+    end
+    if gui then
+        pcall(function() gui:Destroy() end)
+        gui = nil
+    end
+    _G.SoundMenuUnload = nil
+end
+_G.SoundMenuUnload = unload
+closeBtn.MouseButton1Click:Connect(unload)
+]==]
+
+_G.SoundMenuBody = __BODY
+local run, err = loadstring(__BODY)
+if run then
+    run()
+else
+    warn("MENU ÂM THANH: " .. tostring(err))
+end
